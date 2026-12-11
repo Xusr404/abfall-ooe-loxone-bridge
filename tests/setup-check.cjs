@@ -34,7 +34,7 @@ script = script.replace('restore();render();loadSnapshot();', `
 vm.runInContext(script, context);
 const form=context.form;
 (()=>{
-  form.setAddress();form.setKey('secret🔑');form.render();
+  form.setAddress();form.setKey('secret🔑');elements.get('apiKey').listeners.input();
   assert.equal(elements.get('downloadTemplate').disabled,false);
   const url=new URL(form.pickupUrl());
   assert.equal(url.searchParams.has('intervals'),false);
@@ -47,8 +47,9 @@ const form=context.form;
   assert.ok(xml.includes('&amp;'));
   assert.ok(!/Address="[^"]*&(?!(?:amp|lt|gt|quot|apos);)/.test(xml));
   assert.equal(new URL(xml.match(/Address="([^"]+)"/)[1].replaceAll('&amp;','&')).href,url.href);
+  assert.ok(stored, 'API key input should save setup settings');
   assert.ok(!stored.includes('secret')&&!stored.includes('apiKey'));
-  form.resetAfter(3);form.render();assert.equal(form.ready(),false);
+  form.resetAfter(3);form.render();assert.equal(elements.get('downloadTemplate').disabled,true);
   assert.ok(!html.includes('intervalHeading'));
   console.log('Setup address, URL and XML checks passed');
 })();
