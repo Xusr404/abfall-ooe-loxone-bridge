@@ -12,7 +12,7 @@ from typing import Any
 from aiohttp import web
 
 from .common import (
-    LOGGER, LOCATION_FIELDS, NAME_FIELDS, normalized_name_key, normalize_name,
+    LOGGER, LOCATION_FIELDS, NAME_FIELDS, missing_waste_types, normalized_name_key, normalize_name,
 )
 
 from .auth import require_api_key
@@ -88,6 +88,10 @@ class BridgeHttpMixin:
         try:
             response = await self._handle_pickups(request)
         except web.HTTPException as err:
+            if isinstance(err, web.HTTPServiceUnavailable) and request.path.endswith("/pickups"):
+                body = json.loads(err.text)
+                body["by_waste_type"] = missing_waste_types(request.query.get("details") == "1")
+                err.text = json.dumps(body)
             event.update(
                 http_status=err.status,
                 outcome="error",

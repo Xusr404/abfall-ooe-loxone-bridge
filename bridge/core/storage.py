@@ -11,7 +11,7 @@ from typing import Any
 
 from aiohttp import web
 
-from .common import CachePersistenceError, LOCAL_TZ, LOGGER, LOCATION_FIELDS, ID_RE, deserialize_pickup
+from .common import CachePersistenceError, EXPECTED_WASTE_TYPES, LOCAL_TZ, LOGGER, LOCATION_FIELDS, ID_RE, deserialize_pickup
 
 class BridgeStorageMixin:
     @staticmethod
@@ -108,8 +108,12 @@ class BridgeStorageMixin:
                 rows.append(row)
             except (KeyError, ValueError, TypeError):
                 continue
-        return {**entry, "pickups": rows, "type_intervals": choices,
-                "had_pickups": bool(entry.get("had_pickups") or entry["pickups"])}
+        cleaned = {**entry, "pickups": rows, "type_intervals": choices,
+                   "had_pickups": bool(entry.get("had_pickups") or entry["pickups"])}
+        verified = cleaned.pop("verified_missing_waste_types", None)
+        if isinstance(verified, list) and all(name in EXPECTED_WASTE_TYPES for name in verified):
+            cleaned["verified_missing_waste_types"] = verified
+        return cleaned
 
     async def load(self, _app: web.Application) -> None:
         try:

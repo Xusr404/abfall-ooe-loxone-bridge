@@ -20,6 +20,17 @@ LOCAL_TZ = ZoneInfo("Europe/Vienna")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 LOCATION_FIELDS = ("district_id", "city_id", "street_id", "house_number_id")
 NAME_FIELDS = ("district_name", "city_name", "street_name", "house_number_name")
+EXPECTED_WASTE_TYPES = ("Bioabfall", "Altpapier", "Restabfall", "Gelber Sack")
+
+
+def missing_waste_types(details: bool = False) -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {
+        name: {"date": -1, "days_until": -1} for name in EXPECTED_WASTE_TYPES
+    }
+    if details:
+        for value in result.values():
+            value["upcoming"] = []
+    return result
 
 
 def utc_now() -> datetime:

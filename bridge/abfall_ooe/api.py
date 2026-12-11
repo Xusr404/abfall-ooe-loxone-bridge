@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import aiohttp
 
@@ -32,8 +32,9 @@ from .parser import (
     parse_type_intervals,
 )
 
-BASE_URL = "https://www.umweltprofis.at"
+BASE_URL = "https://www.ooe-umweltverbaende.at"
 CALENDAR_PAGE = f"{BASE_URL}/linz-land/module/wann-wird-mein-abfall-abgeholt.html"
+LEGACY_HOSTS = frozenset({"umweltprofis.at", "www.umweltprofis.at"})
 FORM_PREFIX = "tx_ecxumweltprofis_pi2"
 TIMEOUT = aiohttp.ClientTimeout(total=30)
 HEADERS = {"User-Agent": "AbfallOoe-Loxone-Bridge"}
@@ -46,9 +47,18 @@ class AbfallOoeError(Exception):
 class AbfallOoeConnectionError(AbfallOoeError):
     """The site could not be reached or answered with an error."""
 
+    def __init__(self, message: str, *, stage: str | None = None, status: int | None = None) -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.status = status
+
 
 class AbfallOoeParseError(AbfallOoeError):
     """The site's markup changed and could not be parsed."""
+
+    def __init__(self, message: str, *, stage: str | None = None) -> None:
+        super().__init__(message)
+        self.stage = stage
 
 
 @dataclass(frozen=True)
@@ -69,6 +79,25 @@ class CalendarData:
     type_intervals: dict[str, dict[str, str]]
 
 
+@dataclass(frozen=True)
+class FetchedResponse:
+    """Response text plus the final URL after any HTTP redirects."""
+
+    text: str
+    url: str
+    redirected: bool
+
+
+def resolve_site_url(url: str, base_url: str) -> str:
+    """Resolve a page URL and rebase legacy same-site links onto its origin."""
+    resolved = urljoin(base_url, url)
+    target = urlsplit(resolved)
+    origin = urlsplit(base_url)
+    if target.hostname and target.hostname.casefold() in LEGACY_HOSTS:
+        target = target._replace(scheme=origin.scheme, netloc=origin.netloc)
+    return urlunsplit(target)
+
+
 class AbfallOoeClient:
     """Talks to umweltprofis.at.
 
@@ -79,45 +108,60 @@ class AbfallOoeClient:
 
     def __init__(self, session: aiohttp.ClientSession) -> None:
         self._session = session
-        self._page: str | None = None
+        self._page: FetchedResponse | None = None
 
-    async def _request(self, method: str, url: str, **kwargs) -> str:
+    async def _request(self, method: str, url: str, *, stage: str, **kwargs) -> FetchedResponse:
         try:
             async with self._session.request(
                 method, url, headers=HEADERS, timeout=TIMEOUT, **kwargs
             ) as resp:
                 resp.raise_for_status()
-                return await resp.text()
+                return FetchedResponse(await resp.text(), str(resp.url), bool(resp.history))
+        except aiohttp.ClientResponseError as err:
+            raise AbfallOoeConnectionError(
+                f"{method} request failed with HTTP {err.status}",
+                stage=stage,
+                status=err.status,
+            ) from err
         except (aiohttp.ClientError, TimeoutError) as err:
-            raise AbfallOoeConnectionError(f"{method} {url} failed: {err}") from err
+            raise AbfallOoeConnectionError(
+                f"{method} request failed ({type(err).__name__})", stage=stage
+            ) from err
 
-    async def _load_page(self, force: bool = False) -> str:
+    async def _load_page(self, force: bool = False) -> FetchedResponse:
         if self._page is None or force:
-            self._page = await self._request("GET", CALENDAR_PAGE)
+            self._page = await self._request("GET", CALENDAR_PAGE, stage="load_calendar_page")
         return self._page
 
     async def _lookup(self, name: str, value: str, value2: str | None = None) -> dict[str, str]:
-        urls = parse_ajax_urls(await self._load_page())
+        page = await self._load_page()
+        urls = parse_ajax_urls(page.text)
         if name not in urls:
-            raise AbfallOoeParseError(f"Lookup endpoint {name} not found on page")
-        url = urls[name].replace(PLACEHOLDER, str(value))
+            raise AbfallOoeParseError(f"Lookup endpoint {name} not found on page", stage=name)
+        url = resolve_site_url(urls[name], page.url).replace(PLACEHOLDER, str(value))
         if value2 is not None:
             url = url.replace(PLACEHOLDER2, str(value2))
-        body = await self._request("GET", url)
+        response = await self._request("GET", url, stage=name)
         try:
-            items = json.loads(body)
+            items = json.loads(response.text)
         except ValueError as err:
-            raise AbfallOoeParseError(f"{name} did not return JSON") from err
-        return {
-            str(item["uid"]): str(item["title"]).strip()
-            for item in items
-            if str(item.get("title", "")).strip()
-        }
+            raise AbfallOoeParseError(f"{name} did not return JSON", stage=name) from err
+        if not isinstance(items, list):
+            raise AbfallOoeParseError(f"{name} returned an unexpected JSON structure", stage=name)
+        result = {}
+        for item in items:
+            if not isinstance(item, dict) or item.get("uid") is None:
+                raise AbfallOoeParseError(f"{name} returned an invalid lookup item", stage=name)
+            title = str(item.get("title", "")).strip()
+            if title:
+                result[str(item["uid"])] = title
+        return result
 
     async def get_districts(self) -> dict[str, str]:
-        districts = parse_districts(await self._load_page())
+        page = await self._load_page()
+        districts = parse_districts(page.text)
         if not districts:
-            raise AbfallOoeParseError("District list not found on page")
+            raise AbfallOoeParseError("District list not found on page", stage="parse_districts")
         return districts
 
     async def get_cities(self, district: str) -> dict[str, str]:
@@ -135,9 +179,9 @@ class AbfallOoeClient:
     async def get_calendar(self, location: Location) -> CalendarData:
         """Select the location in the session and return its pickups."""
         page = await self._load_page(force=True)
-        form = parse_location_form(page)
+        form = parse_location_form(page.text)
         if form is None:
-            raise AbfallOoeParseError("Location form not found on page")
+            raise AbfallOoeParseError("Location form not found on page", stage="parse_location_form")
 
         data = dict(form.hidden_fields)
         data.update(
@@ -148,14 +192,36 @@ class AbfallOoeClient:
                 f"{FORM_PREFIX}[location][houseNumber]": location.house_number,
             }
         )
-        body = await self._request("POST", urljoin(BASE_URL, form.action), data=data)
-
-        calendar_url = parse_redirect(body) or CALENDAR_PAGE
-        page = await self._request("GET", calendar_url)
-        return CalendarData(
-            pickups=parse_pickups(page),
-            type_intervals=parse_type_intervals(page),
+        form_url = resolve_site_url(form.action, page.url)
+        post_response = await self._request(
+            "POST", form_url, data=data, stage="submit_address"
         )
+
+        redirect_url = parse_redirect(post_response.text)
+        if not redirect_url and post_response.redirected:
+            calendar = self._parse_calendar(post_response.text)
+            if calendar.pickups:
+                return calendar
+        calendar_url = (
+            resolve_site_url(redirect_url, post_response.url)
+            if redirect_url
+            else page.url
+        )
+        calendar_page = await self._request(
+            "GET", calendar_url, stage="fetch_selected_calendar"
+        )
+        return self._parse_calendar(calendar_page.text)
+
+    @staticmethod
+    def _parse_calendar(page: str) -> CalendarData:
+        try:
+            pickups = parse_pickups(page)
+        except ValueError as err:
+            raise AbfallOoeParseError(
+                "Selected calendar contained a malformed pickup row",
+                stage="parse_selected_calendar",
+            ) from err
+        return CalendarData(pickups, parse_type_intervals(page))
 
     async def get_pickups(
         self, location: Location, interval: str | None, interval_title: str | None = None

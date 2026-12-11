@@ -14,7 +14,7 @@ class ParserTests(TestCase):
 
     def test_calendar_decodes_names_dates_and_intervals(self):
         rows = parse_pickups(self.page)
-        self.assertEqual(len(rows), 4)  # Malformed and incomplete rows are skipped.
+        self.assertEqual(len(rows), 4)
         self.assertEqual(rows[0].waste_type, "Papier & Karton")
         self.assertEqual(rows[0].date, date(2026, 11, 5))
         self.assertIsNone(rows[0].interval_id)
@@ -33,6 +33,18 @@ class ParserTests(TestCase):
 
     def test_empty_calendar(self):
         self.assertEqual(parse_pickups("<html></html>"), [])
+
+    def test_calendar_rejects_malformed_rows_alongside_valid_rows(self):
+        waste_type = '<td data-value="Restabfall" id="row1-5" class="waste-type-t1"></td>'
+        for malformed in (
+            waste_type,
+            waste_type + '<td data-value="31.02.2026" id="row2-5"></td>',
+            '<td data-value="05.11.2026" id="row2-5"></td>',
+            waste_type.replace("waste-type-t1", "other") +
+            '<td data-value="05.11.2026" id="row2-5"></td>',
+        ):
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                parse_pickups(self.page.replace("</table>", f"<tr>{malformed}</tr></table>"))
 
     def test_name_resolution_prefers_exact_match(self):
         self.assertEqual(select_id({"1": "Perg", "2": "Pergkirchen"}, " Perg ", "city"), "1")

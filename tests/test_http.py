@@ -1,8 +1,10 @@
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 from tests.support import ADDRESS, NAMES, BridgeTestCase, calendar, pickup
 from aiohttp import ClientTimeout
 from aiohttp.test_utils import TestClient, TestServer
+from abfall_ooe.api import AbfallOoeConnectionError
 from loxone_bridge import create_app
 
 
@@ -49,6 +51,31 @@ class HttpTests(BridgeTestCase):
                 self.assertEqual(data["by_waste_type"]["Restabfall"], {"date": "2026-11-05", "days_until": 1})
                 self.assertFalse(data["cache_stale"])
                 self.assertEqual(response.headers["Cache-Control"], "no-store")
+        fetch.assert_awaited_once()
+
+    async def test_unavailable_pickups_include_sentinels_and_retry_metadata(self):
+        fetch = AsyncMock(side_effect=AbfallOoeConnectionError("Upstream unavailable"))
+        with patch.object(self.bridge, "_fetch_calendar", fetch):
+            for details in (False, True):
+                with self.subTest(details=details):
+                    params = {**NAMES, "details": str(int(details))}
+                    response = await self.client.get(
+                        "/api/v1/pickups", params=params, headers={"X-Api-Key": "test-only-key"},
+                    )
+                    self.assertEqual(response.status, 503)
+                    data = await response.json()
+                    self.assertEqual(data["error"], "upstream_unavailable")
+                    self.assertIs(data["temporary"], True)
+                    self.assertGreater(data["retry_after_seconds"], 0)
+                    self.assertEqual(response.headers["Retry-After"], str(data["retry_after_seconds"]))
+                    self.assertEqual(datetime.fromisoformat(data["retry_at"]).tzinfo, timezone.utc)
+                    missing = {"date": -1, "days_until": -1}
+                    if details:
+                        missing["upcoming"] = []
+                    self.assertEqual(data["by_waste_type"], {
+                        "Bioabfall": missing, "Altpapier": missing,
+                        "Restabfall": missing, "Gelber Sack": missing,
+                    })
         fetch.assert_awaited_once()
 
     async def test_invalid_address_input_is_rejected_before_fetch(self):

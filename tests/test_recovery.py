@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import threading
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -11,8 +12,8 @@ from unittest.mock import AsyncMock, Mock, patch
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from tests.support import ADDRESS, NAMES, BridgeTestCase, calendar, pickup
-from abfall_ooe.api import AbfallOoeConnectionError, CalendarData, Location
+from tests.support import ADDRESS, NAMES, BridgeTestCase, Clock, calendar, pickup
+from abfall_ooe.api import AbfallOoeClient, AbfallOoeConnectionError, CalendarData, FetchedResponse, Location
 from core.common import normalized_key, normalized_name_key, select_id, InvalidAddressError
 from core.lookup import LookupPool
 from core.common import deserialize_pickup
@@ -115,6 +116,123 @@ class RecoveryTests(BridgeTestCase):
         self.assertEqual(factory.call_count, 2)
         for field in ("pickups", "address_ids", "fetched_at", "fetched_on"):
             self.assertEqual(entry[field], saved[field])
+
+    async def test_saved_empty_calendar_is_refetched_after_loading(self):
+        self.bridge.cache[self.key] = calendar()
+        await self.bridge._persist()
+        await self.bridge.load(None)
+        self.assertIn(self.key, self.bridge.cache)
+
+        client = upstream()
+        with patch("core.service.AbfallOoeClient", return_value=client):
+            entry, stale, error = await self.bridge.get_calendar(ADDRESS, NAMES)
+
+        client.get_calendar.assert_awaited_once()
+        self.assertTrue(entry["pickups"])
+        self.assertFalse(stale)
+        self.assertIsNone(error)
+
+    async def test_partial_cache_is_refetched_and_remaining_missing_types_are_not_retried(self):
+        self.bridge.cache[self.key] = calendar(pickup())
+        client = upstream()
+        client.get_calendar.return_value = CalendarData([
+            deserialize_pickup(pickup()),
+            deserialize_pickup(pickup("2026-11-06", "Papier & Karton", "t2")),
+        ], {})
+        client.get_calendar.side_effect = None
+        with patch("core.service.AbfallOoeClient", return_value=client):
+            await self.bridge.get_calendar(ADDRESS, NAMES)
+            await self.bridge.load(None)
+            entry, stale, error = await self.bridge.get_calendar(ADDRESS, NAMES)
+
+        client.get_calendar.assert_awaited_once()
+        self.assertFalse(stale)
+        self.assertIsNone(error)
+        result = self.bridge.response_data(entry, NAMES, stale, error)["by_waste_type"]
+        self.assertEqual({name: row["days_until"] for name, row in result.items()},
+                         {"Bioabfall": -1, "Altpapier": 2, "Restabfall": 1, "Gelber Sack": -1})
+
+    async def test_failed_partial_cache_refresh_keeps_dates_and_uses_backoff(self):
+        self.bridge.cache[self.key] = calendar(pickup())
+        fetch = AsyncMock(side_effect=TimeoutError())
+        with patch.object(self.bridge, "_fetch_calendar", fetch):
+            for _ in range(2):
+                entry, stale, error = await self.bridge.get_calendar(ADDRESS, NAMES)
+                self.assertTrue(stale)
+                self.assertEqual(error, "upstream_unavailable")
+                result = self.bridge.response_data(entry, NAMES, stale, error)["by_waste_type"]
+                self.assertEqual(result["Restabfall"]["days_until"], 1)
+                self.assertEqual(result["Altpapier"]["days_until"], -1)
+
+        fetch.assert_awaited_once()
+
+    async def test_saved_empty_calendar_does_not_hide_invalid_address(self):
+        self.bridge.cache[self.key] = calendar()
+        client = upstream()
+        client.get_house_numbers.return_value = {"another-house": "99"}
+        with patch("core.service.AbfallOoeClient", return_value=client):
+            with self.assertRaises(web.HTTPUnprocessableEntity) as caught:
+                await self.bridge.get_calendar(ADDRESS, NAMES)
+
+        self.assertEqual(json.loads(caught.exception.text),
+                         {"error": "address_not_found", "field": "house_number"})
+        client.get_calendar.assert_not_awaited()
+
+    async def test_empty_calendar_without_cache_is_a_parse_failure_not_success(self):
+        client = upstream()
+        client.get_calendar.side_effect = None
+        client.get_calendar.return_value = CalendarData([], {})
+        with patch("core.service.AbfallOoeClient", return_value=client), \
+             patch("core.service.LOGGER.warning") as warning:
+            with self.assertRaises(web.HTTPServiceUnavailable) as caught:
+                await self.bridge.get_calendar(ADDRESS, NAMES)
+
+        self.assertEqual(json.loads(caught.exception.text)["error"], "upstream_unavailable")
+        self.assertNotIn(self.key, self.bridge.cache)
+        warning.assert_called_once()
+        logged = warning.call_args.args[1]
+        self.assertIn('"category":"source_parse_error"', logged)
+        self.assertIn('"stage":"parse_selected_calendar"', logged)
+
+    async def test_partial_calendar_preserves_saved_data_until_complete_refresh(self):
+        saved = calendar(pickup(), fetched_on="2026-11-03")
+        saved["had_pickups"] = True
+        self.bridge.cache[self.key] = copy.deepcopy(saved)
+        first_row = (
+            '<div data-value="Bioabfall" id="row1-1" class="waste-type-t2"></div>'
+            '<div data-value="06.11.2026" id="row2-1"></div>'
+        )
+        second_row = '<div data-value="Restabfall" id="row1-2" class="waste-type-t1"></div>'
+        selected_page = first_row + second_row
+
+        async def request(method, url, *, stage, **kwargs):
+            body = {
+                "load_calendar_page": '<form id="choose-location-form" action="/select"></form>',
+                "submit_address": "address selected",
+                "fetch_selected_calendar": selected_page,
+            }[stage]
+            return FetchedResponse(body, url, False)
+
+        with patch("core.service.AbfallOoeClient", AbfallOoeClient), \
+             patch("core.service.resolve_address", return_value=NEW_IDS), \
+             patch.object(AbfallOoeClient, "_request", side_effect=request) as fetch:
+            entry, stale, error = await self.bridge.get_calendar(ADDRESS, NAMES)
+            self.assertTrue(stale)
+            self.assertEqual(error, "upstream_unavailable")
+            self.assertEqual(entry, saved)
+            self.assertEqual(fetch.await_count, 6)
+            persisted = json.loads(self.bridge.cache_file.read_text(encoding="utf-8"))
+            self.assertEqual(persisted["entries"][self.key], saved)
+
+            selected_page += '<div data-value="07.11.2026" id="row2-2"></div>'
+            Clock.instant += timedelta(seconds=self.bridge.retry_seconds + 1)
+            entry, stale, error = await self.bridge.get_calendar(ADDRESS, NAMES)
+            self.assertFalse(stale)
+            self.assertIsNone(error)
+            self.assertEqual([row["date"] for row in entry["pickups"]], ["2026-11-06", "2026-11-07"])
+            self.assertEqual(entry["address_ids"], NEW_IDS)
+            persisted = json.loads(self.bridge.cache_file.read_text(encoding="utf-8"))
+            self.assertEqual(persisted["entries"][self.key], entry)
 
     async def test_migrated_id_cache_dates_survive_failure_and_restart(self):
         saved = calendar(pickup())  # Today, but revalidation is required.
@@ -289,7 +407,7 @@ class RecoveryTests(BridgeTestCase):
         pool.slots.release()
 
     async def test_current_cache_is_available_while_lookup_queue_is_full(self):
-        self.bridge.cache[self.key] = calendar(pickup())
+        self.bridge.cache[self.key] = calendar(pickup(), verified=True)
         self.bridge.lookups = LookupPool(active=1, queued=0)
         started, finish = asyncio.Event(), asyncio.Event()
         async def blocked():

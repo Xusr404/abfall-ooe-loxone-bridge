@@ -108,6 +108,66 @@ class CacheTests(BridgeTestCase):
         self.assertEqual(len(data["pickups"]), 2)
         self.assertEqual(data["by_waste_type"]["Restabfall"]["upcoming"], [{"date": "2026-11-05", "days_until": 1}])
 
+    def test_paper_karton_alias_uses_stable_altpapier_name(self):
+        entry = calendar(pickup(waste_type="Papier & Karton", type_id="t2"))
+        entry["waste_type_names"] = {"t2": "Papier & Karton"}
+        data = self.bridge.response_data(entry, {}, False, None, details=True)
+        self.assertEqual(data["by_waste_type"]["Altpapier"], {
+            "date": "2026-11-05",
+            "days_until": 1,
+            "upcoming": [{"date": "2026-11-05", "days_until": 1}],
+        })
+        self.assertNotIn("Papier & Karton", data["by_waste_type"])
+        self.assertEqual(data["next_pickup"]["waste_types"], ["Altpapier"])
+        self.assertEqual(data["pickups"][0]["waste_type"], "Altpapier")
+
+    def test_interval_selection_accepts_canonical_name_for_upstream_alias(self):
+        entry = calendar(pickup(waste_type="Papier & Karton", type_id="t2"))
+        entry["waste_type_names"] = {"t2": "Papier & Karton"}
+        entry["type_intervals"] = {"t2": {"o1": "Monthly"}}
+        data = self.bridge.response_data(entry, {}, False, None, intervals={"Altpapier": "Monthly"})
+        self.assertEqual(data["by_waste_type"]["Altpapier"]["date"], "2026-11-05")
+
+    def test_custom_waste_type_interval_matches_trimmed_unicode_equivalent(self):
+        label = "  Grünschnitt  "
+        entry = calendar(
+            pickup(waste_type=label, interval="o1"),
+            pickup(day="2026-11-06", waste_type=label, interval="o2"),
+        )
+        entry["type_intervals"] = {"t1": {"o1": "Weekly", "o2": "Monthly"}}
+        data = self.bridge.response_data(
+            entry, {}, False, None, intervals={"Gru\u0308nschnitt": "Monthly"},
+        )
+        self.assertEqual(data["by_waste_type"][label], {"date": "2026-11-06", "days_until": 2})
+
+    def test_exact_paper_labels_select_intervals_independently(self):
+        entry = calendar(
+            pickup(waste_type="Papier & Karton", interval="o1"),
+            pickup(day="2026-11-06", waste_type="Papier & Karton", interval="o2"),
+            pickup(day="2026-11-07", waste_type="Altpapier", type_id="t2", interval="o3"),
+            pickup(day="2026-11-08", waste_type="Altpapier", type_id="t2", interval="o4"),
+        )
+        entry["type_intervals"] = {
+            "t1": {"o1": "Weekly", "o2": "Monthly"},
+            "t2": {"o3": "Fortnightly", "o4": "Quarterly"},
+        }
+        data = self.bridge.response_data(
+            entry, {}, False, None, details=True,
+            intervals={" Papier & Karton ": "Monthly", "Altpapier": "Quarterly"},
+        )
+        self.assertEqual(
+            [row["date"] for row in data["by_waste_type"]["Altpapier"]["upcoming"]],
+            ["2026-11-06", "2026-11-08"],
+        )
+
+    def test_missing_standard_types_always_use_numeric_sentinel(self):
+        data = self.bridge.response_data(calendar(), {}, False, None, details=True)
+        self.assertEqual(set(data["by_waste_type"]), {
+            "Bioabfall", "Altpapier", "Restabfall", "Gelber Sack",
+        })
+        for value in data["by_waste_type"].values():
+            self.assertEqual(value, {"date": -1, "days_until": -1, "upcoming": []})
+
     def test_empty_calendar_distinguishes_no_dates_from_all_dates_in_past(self):
         for had_pickups, expected in ((False, "no_pickups"), (True, "no_upcoming_pickups")):
             with self.subTest(had_pickups=had_pickups):
@@ -116,3 +176,4 @@ class CacheTests(BridgeTestCase):
                 data = self.bridge.response_data(entry, {}, False, None)
                 self.assertEqual(data["status"], expected)
                 self.assertIsNone(data["next_pickup"])
+                self.assertEqual(data["by_waste_type"]["Altpapier"], {"date": -1, "days_until": -1})

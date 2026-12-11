@@ -61,16 +61,18 @@ This is an excerpt with invented dates and waste types, not data fetched from Um
   "next_pickup": {
     "date": "2026-11-05",
     "days_until": 1,
-    "waste_types": ["Bio", "Restabfall"]
+    "waste_types": ["Bioabfall", "Restabfall"]
   },
   "by_waste_type": {
-    "Bio": {"date": "2026-11-05", "days_until": 1},
-    "Restabfall": {"date": "2026-11-05", "days_until": 1}
+    "Bioabfall": {"date": "2026-11-05", "days_until": 1},
+    "Altpapier": {"date": -1, "days_until": -1},
+    "Restabfall": {"date": "2026-11-05", "days_until": 1},
+    "Gelber Sack": {"date": -1, "days_until": -1}
   }
 }
 ```
 
-Responses also include `fetched_at` and `cache_age_seconds`. A collection on the current Vienna calendar day has `days_until: 0`. Empty results distinguish `no_pickups` from `no_upcoming_pickups` when previously listed collections have passed.
+Responses always include `Bioabfall`, `Altpapier`, `Restabfall`, and `Gelber Sack` in `by_waste_type`; additional upstream types are included too. The upstream label `Papier & Karton` is exposed as `Altpapier`. A type with no upcoming collection in a successfully fetched calendar has numeric `-1` for both `date` and `days_until`. A collection on the current Vienna calendar day has `days_until: 0`. Responses also include `fetched_at` and `cache_age_seconds`.
 
 ## Intervals and cache behavior
 
@@ -82,14 +84,23 @@ lookups and calendar selection. A possible stale-ID/connection failure triggers 
 and retry after a short backoff. The entire individual operation, including queue time and retry,
 has a 20-second budget. Failed attempts have a persisted 60-second retry delay, rather than a daily lockout.
 
-Saved calendars are keyed by names, so changed IDs do not remove their dates. A failed fetch, or an
-empty replacement while future saved dates remain, preserves the previous calendar and last successful
+Saved calendars are keyed by names, so changed IDs do not remove their dates. A failed fetch or a
+calendar page with malformed pickup rows or no pickup rows preserves the previous calendar and last successful
 timestamp. Usable saved dates return `cache_stale: true`, `cache_status: "stale"`,
 `last_successful_fetch_at` (also `fetched_at`), and `refresh_error`. Expired dates are removed;
 a stale calendar with no future dates for the selected interval is never reported as current.
 Without usable saved dates, temporary failures return HTTP `503` with `temporary: true`,
-`retry_after_seconds`, `retry_at` (UTC), and a `Retry-After` header. Retry at or after that time.
-Successful fetches with no collections return `no_pickups` or `no_upcoming_pickups`.
+`retry_after_seconds`, `retry_at` (UTC), and a `Retry-After` header. The pickup response also
+includes all four standard types in `by_waste_type` with `date` and `days_until` set to `-1`.
+Retry at or after the stated time.
+Calendar pages that yield zero parseable rows are treated as parse failures rather than confirmed
+empty schedules. This fails closed until the upstream site's explicit empty-calendar marker is
+identified. `no_upcoming_pickups` is returned when a recognized calendar has only past dates.
+
+A current cache with an unchecked missing standard waste type triggers a calendar refresh. A
+successful fetch records which types still have no upcoming dates for that Vienna day. Later
+requests reuse that result and return `-1` for those types. A failed refresh keeps usable saved
+dates and follows the same retry delay as other calendar failures.
 
 Concurrent requests for one address share one in-flight operation, even if a caller disconnects.
 There are four active individual upstream operations and at most sixteen queued different addresses
@@ -97,7 +108,9 @@ There are four active individual upstream operations and at most sixteen queued 
 `503 lookup_overloaded` with a five-second retry suggestion. Current cached calendars remain available
 without entering the queue. A full refresh uses a separate upstream session and does not occupy these slots.
 
-The calendar website can change independently of this project. Automated tests use synthetic data and do not check the live website.
+The calendar website can change independently of this project. Refresh failure logs include a hashed
+address, failure category, stage, exception type, and upstream HTTP status when available; they do not
+include the full address or response body. Automated tests use synthetic data and do not check the live website.
 
 ## Troubleshooting requests and setup
 
@@ -226,6 +239,8 @@ URLs, browser histories, or proxy logs. Keep the service on a trusted network.
 The template retains commands for `Bioabfall`, `Altpapier`, `Restabfall`, and `Gelber Sack`.
 If your calendar uses different names, edit each command's title and the waste-name literal in its
 `Check` expression to match the JSON `by_waste_type` key exactly. Duplicate a `VirtualInHttpCmd`
-element for additional types and adjust both fields. Missing types have no `days_until` reading;
-do not assume the Miniserver clears an earlier value. Test this and stale-data behavior on your hardware.
+element for additional types and adjust both fields. A `days_until` value of `-1` means there is no
+upcoming collection for that type; `0` means collection today. Fetch failures remain indicated by
+HTTP `503` or by `cache_stale` and `refresh_error` when usable cached data is returned. Test stale-data
+behavior on your hardware.
 The template does not provide a separate stale-data alarm; configure one if required.

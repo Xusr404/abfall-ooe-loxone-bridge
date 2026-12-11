@@ -20,7 +20,7 @@ class ActivityTests(BridgeTestCase):
         self.addAsyncCleanup(self.bridge.close)
 
     def seed_cache(self, entries=None, **metadata):
-        entries = entries if entries is not None else {self.key: calendar(pickup())}
+        entries = entries if entries is not None else {self.key: calendar(pickup(), verified=True)}
         self.bridge.cache_file.write_text(json.dumps({"version": 4, "entries": entries, **metadata}), encoding="utf-8")
 
     def seed_activity(self, last_check=None, requested=None):
@@ -341,7 +341,7 @@ class ActivityTests(BridgeTestCase):
         self.assertEqual(saved["entries"][self.key]["pickups"][0]["date"], "2026-11-12")
 
     async def test_activity_during_its_file_write_is_retained_for_next_daily_write(self):
-        self.bridge.cache[self.key] = calendar(pickup())
+        self.bridge.cache[self.key] = calendar(pickup(), verified=True)
         self.bridge.record_activity(self.key)
         original_stamp = Clock.instant
         loop = asyncio.get_running_loop()
@@ -371,7 +371,7 @@ class ActivityTests(BridgeTestCase):
         self.assertEqual(datetime.fromisoformat(json.loads(self.bridge.activity_file.read_text())["last_requested"][self.key]), original_stamp + timedelta(hours=1))
 
     async def test_expired_dates_prune_in_memory_on_startup_and_cached_reads_without_writing(self):
-        self.seed_cache({self.key: calendar(pickup("2026-11-03"), pickup("2026-11-05"))})
+        self.seed_cache({self.key: calendar(pickup("2026-11-03"), pickup("2026-11-05"), verified=True)})
         self.seed_activity()
         original_cache = self.bridge.cache_file.read_bytes()
         with patch("core.storage.os.replace", wraps=os.replace) as replace:

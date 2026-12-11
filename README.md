@@ -113,7 +113,7 @@ Use one **virtual HTTP input** with the complete pickup URL as its address. The 
 
 Each command reads `days_until` for its waste type: `0` means collection today, `1` means tomorrow. Keep the value mapping at `0 → 0` and `100 → 100`, as in the template. If your response uses another waste-type name, change the command title and the name inside the recognition expression to match its `by_waste_type` key exactly. Add further commands in the same way.
 
-A missing waste type has no `days_until` value; do not interpret a missing reading as zero. The template does not include a stale-data alarm. Check `cache_stale` and availability separately if your automation depends on fresh dates, and verify how your Miniserver handles missing readings. See [the API guide](docs/LOXONE_BRIDGE.md) for response fields and troubleshooting.
+The response always includes these four standard waste types. When a type has no upcoming collection, its `date` and `days_until` are both `-1`; `0` still means collection today. The template does not include a stale-data alarm. Check `cache_stale` and availability separately if your automation depends on fresh dates. See [the API guide](docs/LOXONE_BRIDGE.md) for response fields and troubleshooting.
 
 ## Configuration and network access
 

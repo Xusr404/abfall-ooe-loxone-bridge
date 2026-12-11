@@ -12,7 +12,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-from abfall_ooe.api import AbfallOoeClient, AbfallOoeError, Location
+from abfall_ooe.api import AbfallOoeClient, AbfallOoeError, AbfallOoeParseError, Location
 from abfall_ooe.parser import Pickup, filter_pickups
 from .common import LOGGER, LOCAL_TZ, NAME_FIELDS, normalized_key, normalized_name_key, select_id, utc_now, iso_utc, InvalidAddressError, failure_category, serialize_pickup, deserialize_pickup
 from .http import BridgeHttpMixin
@@ -21,7 +21,30 @@ from .activity import BridgeActivityMixin
 from .auth import validate_api_key
 from .address import resolve_address
 from .lookup import LookupPool, temporary_error
-from .common import LOCATION_FIELDS, normalize_name
+from .common import EXPECTED_WASTE_TYPES, LOCATION_FIELDS, missing_waste_types, normalize_name
+
+_CANONICAL_WASTE_TYPE_NAMES = {
+    **{name.casefold(): name for name in EXPECTED_WASTE_TYPES},
+    "papier & karton": "Altpapier",
+}
+
+
+def canonical_waste_type(name: str) -> str:
+    """Return a stable public name for known upstream waste-type aliases."""
+    normalized = normalize_name(name)
+    return _CANONICAL_WASTE_TYPE_NAMES.get(normalized.casefold(), name)
+
+
+def _select_waste_type_id(names: dict[str, str], query: str) -> str:
+    normalized = normalize_name(query)
+    matches = [key for key, name in names.items() if normalize_name(name) == normalized]
+    if not matches:
+        canonical = canonical_waste_type(query)
+        matches = [key for key, name in names.items() if canonical_waste_type(name) == canonical]
+    if len(matches) != 1:
+        raise InvalidAddressError("address_ambiguous" if matches else "address_not_found", "waste_type")
+    return matches[0]
+
 
 class PickupBridge(BridgeActivityMixin, BridgeStorageMixin, BridgeHttpMixin):
     def __init__(self, cache_file: Path, api_key: str | None, log_file: Path) -> None:
@@ -70,27 +93,38 @@ class PickupBridge(BridgeActivityMixin, BridgeStorageMixin, BridgeHttpMixin):
                     resolved = await resolve_address(client, labels)
                     location = Location(*(resolved[field] for field in LOCATION_FIELDS))
                     calendar = await client.get_calendar(location)
-                    saved = self.cache.get(normalized_name_key(labels), {})
-                    if not calendar.pickups and any(
-                        row.get("date", "") >= datetime.now(LOCAL_TZ).date().isoformat()
-                        for row in saved.get("pickups", [])
-                    ):
-                        raise AbfallOoeError("Empty calendar while saved future dates still exist")
+                    if not calendar.pickups:
+                        raise AbfallOoeParseError(
+                            "Selected calendar contained no parseable pickup rows",
+                            stage="parse_selected_calendar",
+                        )
                     return {
                         "fetched_at": iso_utc(utc_now()), "address_ids": resolved,
-                        "address_names": dict(labels),
                         "pickups": [serialize_pickup(item) for item in calendar.pickups],
                         "type_intervals": calendar.type_intervals,
-                        "waste_type_names": {row.waste_type_id: row.waste_type for row in calendar.pickups},
                     }
-            except InvalidAddressError:
-                raise
-            except (AbfallOoeError, aiohttp.ClientError, TimeoutError) as err:
+            except (AbfallOoeError, aiohttp.ClientError, TimeoutError):
                 self.request_address_refresh()
                 if attempt:
                     raise
                 await asyncio.sleep(self.recovery_backoff)
         raise AssertionError("unreachable")
+
+    @staticmethod
+    def _missing_upcoming_waste_types(entry, today):
+        earliest = today.isoformat()
+        present = {canonical_waste_type(row["waste_type"]) for row in entry.get("pickups", [])
+                   if row["date"] >= earliest}
+        return set(EXPECTED_WASTE_TYPES) - present
+
+    @classmethod
+    def _is_current_calendar(cls, entry, today):
+        # Older versions could cache an empty upstream result as a success.
+        return (entry and not entry.get("require_revalidation")
+                and entry.get("fetched_on") == today.isoformat()
+                and (entry.get("had_pickups") or entry.get("pickups"))
+                and cls._missing_upcoming_waste_types(entry, today).issubset(
+                    entry.get("verified_missing_waste_types", ())))
 
     async def get_calendar(self, values, labels):
         key = normalized_name_key(labels) if all(labels.get(f) for f in NAME_FIELDS) else normalized_key(values)
@@ -103,8 +137,9 @@ class PickupBridge(BridgeActivityMixin, BridgeStorageMixin, BridgeHttpMixin):
             if previous:
                 self.cache[key] = {**copy.deepcopy(previous), "address_names": dict(labels), "require_revalidation": True}
         entry = self.cache.get(key)
-        if entry and not entry.get("require_revalidation") and entry.get("fetched_on") == datetime.now(LOCAL_TZ).date().isoformat():
-            self._prune_past_pickups(entry, datetime.now(LOCAL_TZ).date())
+        today = datetime.now(LOCAL_TZ).date()
+        if self._is_current_calendar(entry, today):
+            self._prune_past_pickups(entry, today)
             return entry, False, None
         try:
             return await self.lookups.run(
@@ -126,7 +161,7 @@ class PickupBridge(BridgeActivityMixin, BridgeStorageMixin, BridgeHttpMixin):
         entry = self.cache.get(key)
         if entry:
             self._prune_past_pickups(entry, today)
-            if not entry.get("require_revalidation") and entry.get("fetched_on") == today.isoformat():
+            if self._is_current_calendar(entry, today):
                 return entry, False, None
         retry_at = self.retry_at.get(key, 0)
         if utc_now().timestamp() < retry_at:
@@ -138,14 +173,14 @@ class PickupBridge(BridgeActivityMixin, BridgeStorageMixin, BridgeHttpMixin):
             raise temporary_error(code, max(1, int(retry_at - utc_now().timestamp())))
         try:
             refreshed = await self._fetch_calendar(values, labels)
-            if not refreshed.get("pickups") and entry and entry.get("pickups"):
-                raise AbfallOoeError("Empty replacement for saved future dates")
             fetched_today = datetime.now(LOCAL_TZ).date()
             refreshed["fetched_on"] = fetched_today.isoformat()
             refreshed["had_pickups"] = bool(refreshed.get("pickups"))
             refreshed["address_names"] = dict(labels)
             refreshed.setdefault("waste_type_names", {row["waste_type_id"]: row["waste_type"] for row in refreshed.get("pickups", [])})
             self._prune_past_pickups(refreshed, fetched_today)
+            refreshed["verified_missing_waste_types"] = sorted(
+                self._missing_upcoming_waste_types(refreshed, fetched_today))
             self.cache[key] = refreshed
             # Only a completed fetch commits IDs. A full address refresh cannot
             # write this map; same-address requests share this task.
@@ -162,7 +197,19 @@ class PickupBridge(BridgeActivityMixin, BridgeStorageMixin, BridgeHttpMixin):
                 text=json.dumps({"error": str(err), "field": err.field}), content_type="application/json",
             ) from err
         except (AbfallOoeError, aiohttp.ClientError, TimeoutError, ValueError, OSError) as err:
-            LOGGER.warning("Calendar fetch failed address=%s category=%s", key[:12], failure_category(err))
+            details = {
+                "address": key[:12],
+                "category": failure_category(err),
+                "stage": getattr(err, "stage", None) or "calendar_fetch",
+                "error_type": type(err).__name__,
+            }
+            upstream_status = getattr(err, "status", None)
+            if upstream_status is not None:
+                details["upstream_status"] = upstream_status
+            LOGGER.warning(
+                "Calendar fetch failed %s",
+                json.dumps(details, ensure_ascii=False, separators=(",", ":")),
+            )
             self.last_errors[key] = "upstream_unavailable"
             self.retry_at[key] = utc_now().timestamp() + self.retry_seconds
             await self._persist()
@@ -185,23 +232,23 @@ class PickupBridge(BridgeActivityMixin, BridgeStorageMixin, BridgeHttpMixin):
         intervals = intervals or {}
         resolved = {}
         waste_names = entry.get("waste_type_names", {row.waste_type_id: row.waste_type for row in pickups})
-        for name in intervals:
+        supplied_intervals = {}
+        for name, title in intervals.items():
             try:
-                select_id(waste_names, name, "waste_type")
+                type_id = _select_waste_type_id(waste_names, name)
             except InvalidAddressError as err:
                 raise web.HTTPUnprocessableEntity(text=json.dumps({"error": str(err), "field": "waste_type"}), content_type="application/json") from err
+            if type_id in supplied_intervals:
+                raise web.HTTPUnprocessableEntity(text=json.dumps({"error": "interval_ambiguous"}), content_type="application/json")
+            supplied_intervals[type_id] = title
         for type_id, choices in type_intervals.items():
             type_name = waste_names.get(type_id)
             if not type_name:
                 continue
-            # Both waste type and interval are names in the public API.
-            supplied = [v for k, v in intervals.items() if normalize_name(k) == normalize_name(type_name)]
-            if len(supplied) > 1:
-                raise web.HTTPUnprocessableEntity(text=json.dumps({"error": "interval_ambiguous"}), content_type="application/json")
             wanted = None
-            if supplied:
+            if type_id in supplied_intervals:
                 try:
-                    wanted = select_id(choices, supplied[0], "interval")
+                    wanted = select_id(choices, supplied_intervals[type_id], "interval")
                 except InvalidAddressError as err:
                     raise web.HTTPUnprocessableEntity(text=json.dumps({"error": "interval_ambiguous" if str(err) == "address_ambiguous" else "interval_not_found", "waste_type": type_name}), content_type="application/json") from err
             elif choices:
@@ -219,7 +266,7 @@ class PickupBridge(BridgeActivityMixin, BridgeStorageMixin, BridgeHttpMixin):
         upcoming.sort(key=lambda item: (item.date, item.waste_type.casefold()))
         by_type: dict[str, list[Pickup]] = {}
         for pickup in upcoming:
-            by_type.setdefault(pickup.waste_type, []).append(pickup)
+            by_type.setdefault(canonical_waste_type(pickup.waste_type), []).append(pickup)
 
         next_pickup = None
         if upcoming:
@@ -228,12 +275,15 @@ class PickupBridge(BridgeActivityMixin, BridgeStorageMixin, BridgeHttpMixin):
                 "date": first_date.isoformat(),
                 "days_until": (first_date - today).days,
                 "waste_types": sorted(
-                    {item.waste_type for item in upcoming if item.date == first_date},
+                    {canonical_waste_type(item.waste_type) for item in upcoming if item.date == first_date},
                     key=str.casefold,
                 ),
             }
 
-        by_waste_type: dict[str, dict[str, Any]] = {}
+        # Keep the four standard Loxone command keys present even when the
+        # calendar has no upcoming collection for one of them. A numeric -1
+        # sentinel is distinct from a collection due today (0 days).
+        by_waste_type = missing_waste_types(details)
         for waste_type, items in by_type.items():
             first = items[0]
             by_waste_type[waste_type] = {
@@ -253,7 +303,7 @@ class PickupBridge(BridgeActivityMixin, BridgeStorageMixin, BridgeHttpMixin):
 
         fetched = datetime.fromisoformat(entry["fetched_at"])
         age = max(0, int((utc_now() - fetched).total_seconds()))
-        stale = stale or entry.get("fetched_on") != datetime.now(LOCAL_TZ).date().isoformat()
+        stale = stale or entry.get("fetched_on") != today.isoformat()
         result = {
             "ok": status == "ok",
             "status": status,
@@ -261,7 +311,7 @@ class PickupBridge(BridgeActivityMixin, BridgeStorageMixin, BridgeHttpMixin):
             "last_successful_fetch_at": entry["fetched_at"],
             "cache_status": "stale" if stale else "current",
             "cache_age_seconds": age,
-            "cache_stale": stale or entry.get("fetched_on") != datetime.now(LOCAL_TZ).date().isoformat(),
+            "cache_stale": stale,
             "refresh_error": refresh_error,
             "next_pickup": next_pickup,
             "by_waste_type": by_waste_type,
@@ -275,7 +325,7 @@ class PickupBridge(BridgeActivityMixin, BridgeStorageMixin, BridgeHttpMixin):
             }
             result["pickups"] = [
                 {
-                    "waste_type": item.waste_type,
+                    "waste_type": canonical_waste_type(item.waste_type),
                     "date": item.date.isoformat(),
                     "days_until": (item.date - today).days,
                 }

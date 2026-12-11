@@ -12,6 +12,7 @@ import aiohttp
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bridge"))
 
 from core.service import PickupBridge
+from core.common import EXPECTED_WASTE_TYPES
 
 
 NAMES = {"district_name": "Testbezirk", "city_name": "Testgemeinde", "street_name": "Teststraße", "house_number_name": "1"}
@@ -32,9 +33,13 @@ def pickup(day="2026-11-05", waste_type="Restabfall", type_id="t1", interval="o1
             "interval_id": interval, "interval": "2-wöchentlich"}
 
 
-def calendar(*rows, fetched_on="2026-11-04"):
-    return {"fetched_at": "2026-11-04T10:00:00+00:00", "fetched_on": fetched_on,
-            "address_ids": dict(ADDRESS), "pickups": list(rows), "type_intervals": {}}
+def calendar(*rows, fetched_on="2026-11-04", verified=False):
+    entry = {"fetched_at": "2026-11-04T10:00:00+00:00", "fetched_on": fetched_on,
+             "address_ids": dict(ADDRESS), "pickups": list(rows), "type_intervals": {}}
+    if verified:
+        present = {row["waste_type"] for row in rows if row["date"] >= fetched_on}
+        entry["verified_missing_waste_types"] = sorted(set(EXPECTED_WASTE_TYPES) - present)
+    return entry
 
 
 class BridgeTestCase(IsolatedAsyncioTestCase):

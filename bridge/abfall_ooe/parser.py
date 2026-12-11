@@ -106,30 +106,30 @@ def parse_type_intervals(page: str) -> dict[str, dict[str, str]]:
 
 
 def parse_pickups(page: str) -> list[Pickup]:
-    """Parse the three-column calendar table (type / date / interval)."""
+    """Parse pickup rows, rejecting an incomplete recognized calendar."""
     dates = {row: value for value, row in _ROW2_RE.findall(page)}
     intervals = {row: value for value, row in _ROW3_RE.findall(page)}
 
     pickups: list[Pickup] = []
     for name, row, classes in _ROW1_RE.findall(page):
         type_match = _WASTE_TYPE_CLASS_RE.search(classes)
-        raw_date = dates.get(row)
-        if type_match is None or raw_date is None:
-            continue
-        try:
-            pickup_date = datetime.strptime(raw_date.strip(), "%d.%m.%Y").date()
-        except ValueError:
-            continue
+        raw_date = dates.pop(row, None)
+        name = html.unescape(name).strip()
+        if type_match is None or not name or raw_date is None:
+            raise ValueError("Incomplete pickup row")
+        pickup_date = datetime.strptime(raw_date.strip(), "%d.%m.%Y").date()
         interval_match = _INTERVAL_CLASS_RE.search(classes)
         pickups.append(
             Pickup(
                 waste_type_id=type_match.group(1),
-                waste_type=html.unescape(name).strip(),
+                waste_type=name,
                 date=pickup_date,
                 interval_id=interval_match.group(1) if interval_match else None,
                 interval=html.unescape(intervals.get(row, "")).strip(),
             )
         )
+    if dates:
+        raise ValueError("Pickup date has no matching waste type")
     return pickups
 
 

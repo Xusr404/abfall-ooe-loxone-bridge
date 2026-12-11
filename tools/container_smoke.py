@@ -31,8 +31,10 @@ ids = dict(district_id='2', city_id='10', street_id='20', house_number_id='30')
 names = dict(district_name='Synthetic', city_name='Test', street_name='Street', house_number_name='1')
 entry = dict(fetched_at=datetime.now(timezone.utc).isoformat(), fetched_on=str(today),
              address_ids=ids, type_intervals={}, had_pickups=True,
-             pickups=[dict(waste_type_id='t1', waste_type='Synthetic', date=str(today+timedelta(days=1)),
-                           interval_id=None, interval='')])
+             pickups=[dict(waste_type_id=f't{index}', waste_type=waste_type,
+                           date=str(today+timedelta(days=1)), interval_id=None, interval='')
+                      for index, waste_type in enumerate(
+                          ('Bioabfall', 'Altpapier', 'Restabfall', 'Gelber Sack'), start=1)])
 Path('/app/bridge/data/loxone_bridge_cache.json').write_text(json.dumps(
     dict(version=3, entries={normalized_name_key(names): entry})), encoding='utf-8')
 Path('/app/tools/helpers/data/address-data.json').write_text(
