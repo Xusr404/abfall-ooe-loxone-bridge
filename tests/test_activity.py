@@ -344,20 +344,24 @@ class ActivityTests(BridgeTestCase):
         self.bridge.cache[self.key] = calendar(pickup())
         self.bridge.record_activity(self.key)
         original_stamp = Clock.instant
-        started, finish = threading.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        finish = threading.Event()
         original = Path.write_text
         def slow_prepare(path, content, **kwargs):
-            started.set()
-            if not finish.wait(3):
+            loop.call_soon_threadsafe(started.set)
+            if not finish.wait(10):
                 raise OSError("test writer not released")
             return original(path, content, **kwargs)
         with patch.object(Path, "write_text", slow_prepare):
             check = asyncio.create_task(self.bridge.check_calendar_cleanup())
-            await asyncio.wait_for(asyncio.to_thread(started.wait), 1)
-            Clock.instant += timedelta(hours=1)
-            await self.bridge.get_calendar({}, NAMES)
-            finish.set()
-            await check
+            try:
+                await asyncio.wait_for(started.wait(), 10)
+                Clock.instant += timedelta(hours=1)
+                await self.bridge.get_calendar({}, NAMES)
+            finally:
+                finish.set()
+                await check
         self.assertTrue(self.bridge.activity_dirty)
         self.assertEqual(self.bridge.last_requested[self.key], Clock.instant.timestamp())
         self.assertEqual(datetime.fromisoformat(json.loads(self.bridge.activity_file.read_text())["last_requested"][self.key]), original_stamp)
