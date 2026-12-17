@@ -181,6 +181,26 @@ class AbfallOoeClientTests(IsolatedAsyncioTestCase):
             f"{BASE_URL}/linz-land/module/cities.html?district%5D=district-7&cHash=keep-me",
         )
 
+    async def test_signed_lookup_urls_send_selection_as_query_parameter(self):
+        for method, name, field in (
+            ("get_cities", "ajaxCityUrl", "district"),
+            ("get_streets", "ajaxStreetUrl", "city"),
+            ("get_house_numbers", "ajaxHouseNumberUrl", "street"),
+        ):
+            with self.subTest(field=field):
+                endpoint = f"{BASE_URL}/lookup?cHash=keep-me"
+                session = _Session([
+                    _Response(f"var {name} = '{endpoint}';", BASE_URL),
+                    _Response('[{"uid":2,"title":"Result"}]', endpoint),
+                ])
+                client = AbfallOoeClient(session)
+
+                self.assertEqual(await getattr(client, method)("10"), {"2": "Result"})
+                self.assertEqual(session.calls[1][1], endpoint)
+                self.assertEqual(
+                    session.calls[1][2]["params"], {f"tx_ecxumweltprofis_pi2[{field}]": "10"}
+                )
+
     def test_resolve_site_url_rebases_only_legacy_same_site_hosts(self):
         self.assertEqual(
             resolve_site_url("/calendar?x=1", f"{BASE_URL}/page"),

@@ -12,6 +12,7 @@ import time
 import re
 import sys
 from collections.abc import Awaitable, Callable
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import aiohttp
@@ -21,7 +22,7 @@ BRIDGE_DIR = Path(__file__).resolve().parents[2] / "bridge"
 sys.path.insert(0, str(BRIDGE_DIR))
 
 from core.auth import require_api_key, validate_api_key
-from abfall_ooe.api import AbfallOoeClient, AbfallOoeError
+from abfall_ooe.api import AbfallOoeClient, AbfallOoeError, AbfallOoeParseError
 from refresh_address_data import DEFAULT_OUTPUT, build_snapshot, write_snapshot, validate_snapshot
 from core.address import resolve_address
 from core.common import NAME_FIELDS, InvalidAddressError, normalized_name_key
@@ -79,13 +80,16 @@ async def handle_address_data(_request: web.Request) -> web.Response:
     return web.FileResponse(ADDRESS_DATA_FILE, headers={"Cache-Control": "no-store"})
 
 
-async def _run_address_refresh(app: web.Application) -> None:
+async def _run_address_refresh(
+    app: web.Application, marker: Path, started_at: float, failures: int
+) -> None:
     state = app["address_refresh_state"]
     state.update(status="running", message="Adressliste wird geladen …", error=None)
 
     def report_progress(message: str) -> None:
         state["message"] = message
 
+    retry_delay = 60
     try:
         async with asyncio.timeout(900):
             snapshot = await build_snapshot(delay=0.05, progress=report_progress)
@@ -104,16 +108,46 @@ async def _run_address_refresh(app: web.Application) -> None:
             message="Adressliste wurde aktualisiert.",
             updated_at=snapshot["updated_at"],
         )
+        failures = 0
+        retry_delay = 3600
     except asyncio.CancelledError:
         state.update(status="error", message="Aktualisierung wurde abgebrochen.", error="cancelled")
         raise
     except Exception as err:
+        failures = min(failures + 1, 5)
+        retry_delay = min(60 * 2 ** (failures - 1), 600)
+        upstream = err.__cause__
+        if isinstance(upstream, aiohttp.ClientResponseError) and upstream.headers:
+            retry_after = upstream.headers.get("Retry-After", "")
+            if retry_after.isascii() and retry_after.isdecimal() and len(retry_after) <= 10:
+                retry_delay = max(retry_delay, int(retry_after))
+            elif retry_after:
+                try:
+                    retry_delay = max(
+                        retry_delay, parsedate_to_datetime(retry_after).timestamp() - time.time()
+                    )
+                except (ValueError, OverflowError, OSError):
+                    pass
         LOGGER.warning("Address list refresh failed (%s): %s", type(err).__name__, err)
         state.update(
             status="error",
-            message="Adressliste konnte nicht aktualisiert werden. Prüfe die Internetverbindung und versuche es erneut.",
+            message="Adressliste konnte nicht aktualisiert werden. "
+            + ("Der Adressdienst lieferte ungültige oder unvollständige Daten."
+               if isinstance(err, (ValueError, AbfallOoeParseError))
+               else "Versuche es erneut, sobald die Wartezeit abgelaufen ist."),
             error=type(err).__name__,
         )
+    finally:
+        retry_at = time.time() + retry_delay
+        state["retry_at"] = retry_at
+        try:
+            write_snapshot(marker, {
+                "started_at": started_at,
+                "retry_at": retry_at,
+                "failures": failures,
+            })
+        except OSError:
+            LOGGER.warning("Could not save address refresh cooldown", exc_info=True)
 
 
 async def handle_refresh_address_data(request: web.Request) -> web.Response:
@@ -134,15 +168,19 @@ def start_address_refresh(app):
     if task is None or task.done():
         marker = ADDRESS_DATA_FILE.with_name("address-refresh-attempt.json")
         try:
-            last = json.loads(marker.read_text(encoding="utf-8"))["started_at"]
-            if not isinstance(last, (int, float)) or not math.isfinite(last):
+            saved = json.loads(marker.read_text(encoding="utf-8"))
+            last = saved["started_at"]
+            retry_at = saved.get("retry_at", last + 60)
+            failures = saved.get("failures", 0)
+            if (not isinstance(retry_at, (int, float)) or not math.isfinite(retry_at)
+                    or type(failures) is not int or not 0 <= failures <= 5):
                 raise ValueError("invalid marker")
         except FileNotFoundError:
-            last = 0
+            retry_at, failures = 0, 0
         except (ValueError, KeyError, TypeError, OSError):
             raise web.HTTPServiceUnavailable(text="Refresh cooldown state unreadable")
         now = time.time()
-        remaining = math.ceil(last + 3600 - now)
+        remaining = math.ceil(retry_at - now)
         if remaining > 0:
             raise web.HTTPTooManyRequests(
                 text=json.dumps({"error": "refresh_cooldown"}), content_type="application/json",
@@ -150,7 +188,7 @@ def start_address_refresh(app):
             )
         # No await between the task check, durable marker and task creation.
         try:
-            write_snapshot(marker, {"started_at": now})
+            write_snapshot(marker, {"started_at": now, "failures": failures})
         except OSError:
             raise web.HTTPServiceUnavailable(text="Cannot persist refresh cooldown")
         app["address_refresh_state"].update(
@@ -159,7 +197,7 @@ def start_address_refresh(app):
             error=None,
         )
         app["address_refresh_task"] = asyncio.create_task(
-            _run_address_refresh(app)
+            _run_address_refresh(app, marker, now, failures)
         )
 
 

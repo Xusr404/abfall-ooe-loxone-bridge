@@ -112,6 +112,7 @@ class ReleaseHttpTests(test_http.HttpTests):
             raise OSError("synthetic failure")
 
         with patch.object(helper, "ADDRESS_DATA_FILE", self.folder / "addresses.json"), \
+             patch.object(helper.time, "time", return_value=1000) as clock, \
              patch.object(helper, "build_snapshot", side_effect=fail) as build:
             self.assertEqual((await self.client.post(endpoint, headers={"X-Refresh-Request": "1"})).status, 401)
             self.assertEqual((await self.client.post(endpoint, headers=headers)).status, 202)
@@ -122,9 +123,19 @@ class ReleaseHttpTests(test_http.HttpTests):
             await self.client.app._subapps[0]["address_refresh_task"]
             response = await self.client.post(endpoint, headers=headers)
             self.assertEqual(response.status, 429)
-            self.assertGreater(int(response.headers["Retry-After"]), 0)
+            self.assertEqual(response.headers["Retry-After"], "60")
             async with TestClient(TestServer(create_app(self.bridge))) as restarted:
-                self.assertEqual((await restarted.post(endpoint, headers=headers)).status, 429)
+                clock.return_value = 1059
+                response = await restarted.post(endpoint, headers=headers)
+                self.assertEqual(response.status, 429)
+                self.assertEqual(response.headers["Retry-After"], "1")
+                clock.return_value = 1060
+                self.assertEqual((await restarted.post(endpoint, headers=headers)).status, 202)
+                await restarted.app._subapps[0]["address_refresh_task"]
+                self.assertEqual(build.await_count, 2)
+                response = await restarted.post(endpoint, headers=headers)
+                self.assertEqual(response.status, 429)
+                self.assertEqual(response.headers["Retry-After"], "120")
 
     async def test_refresh_without_key_after_cooldown_and_marker_failure(self):
         import address_helper_server as helper
@@ -133,13 +144,29 @@ class ReleaseHttpTests(test_http.HttpTests):
         self.bridge.api_key = None
         marker = self.folder / "address-refresh-attempt.json"
         marker.write_text(json.dumps({"started_at": 1000}), encoding="utf-8")
+        snapshot = {
+            "schema_version": 1,
+            "updated_at": "2026-12-17T20:00:00+00:00",
+            "districts": [{"id": "1", "name": "District", "cities": [
+                {"id": "2", "name": "City", "streets": [{"id": "3", "name": "Street"}]},
+            ]}],
+        }
         with patch.object(helper, "ADDRESS_DATA_FILE", self.folder / "addresses.json"), \
-             patch.object(helper.time, "time", return_value=4601), \
-             patch.object(helper, "build_snapshot", AsyncMock(return_value={"updated_at": "synthetic"})) as build:
+             patch.object(helper.time, "time", return_value=1059) as clock, \
+             patch.object(helper, "build_snapshot", AsyncMock(return_value=snapshot)) as build:
+            response = await self.client.post(endpoint, headers=headers)
+            self.assertEqual(response.status, 429)
+            self.assertEqual(response.headers["Retry-After"], "1")
+            clock.return_value = 1060
             response = await self.client.post(endpoint, headers=headers)
             self.assertEqual(response.status, 202)
             await self.client.app._subapps[0]["address_refresh_task"]
             build.assert_awaited_once()
-            self.assertEqual(json.loads(marker.read_text())["started_at"], 4601)
+            self.assertEqual(json.loads(marker.read_text()), {
+                "started_at": 1060, "retry_at": 4660, "failures": 0,
+            })
+            response = await self.client.post(endpoint, headers=headers)
+            self.assertEqual(response.status, 429)
+            self.assertEqual(response.headers["Retry-After"], "3600")
             marker.write_text("broken", encoding="utf-8")
             self.assertEqual((await self.client.post(endpoint, headers=headers)).status, 503)

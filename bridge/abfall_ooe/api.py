@@ -3,8 +3,8 @@
 The site is a TYPO3/Extbase app without a public API. The flow is:
 
 1. GET the calendar page -> session cookie, hidden form tokens and the
-   ``ajax*Url`` lookup endpoints (signed with a cHash; the ``###REPLACE###``
-   placeholder may be substituted without invalidating it).
+   ``ajax*Url`` lookup endpoints signed with a cHash. Send the selected ID
+   as a query parameter or substitute it into a legacy placeholder.
 2. Lookups return JSON lists of ``{"uid": ..., "title": ...}``.
 3. POST the chosen location to the form action; the location is stored in
    the session (``fe_typo_user`` cookie).
@@ -133,15 +133,23 @@ class AbfallOoeClient:
             self._page = await self._request("GET", CALENDAR_PAGE, stage="load_calendar_page")
         return self._page
 
-    async def _lookup(self, name: str, value: str, value2: str | None = None) -> dict[str, str]:
+    async def _lookup(
+        self, name: str, value: str, value2: str | None = None, *, field: str | None = None
+    ) -> dict[str, str]:
         page = await self._load_page()
         urls = parse_ajax_urls(page.text)
         if name not in urls:
             raise AbfallOoeParseError(f"Lookup endpoint {name} not found on page", stage=name)
-        url = resolve_site_url(urls[name], page.url).replace(PLACEHOLDER, str(value))
-        if value2 is not None:
-            url = url.replace(PLACEHOLDER2, str(value2))
-        response = await self._request("GET", url, stage=name)
+        url = resolve_site_url(urls[name], page.url)
+        if field is not None and PLACEHOLDER not in url:
+            response = await self._request(
+                "GET", url, stage=name, params={f"{FORM_PREFIX}[{field}]": str(value)}
+            )
+        else:
+            url = url.replace(PLACEHOLDER, str(value))
+            if value2 is not None:
+                url = url.replace(PLACEHOLDER2, str(value2))
+            response = await self._request("GET", url, stage=name)
         try:
             items = json.loads(response.text)
         except ValueError as err:
@@ -165,13 +173,13 @@ class AbfallOoeClient:
         return districts
 
     async def get_cities(self, district: str) -> dict[str, str]:
-        return await self._lookup("ajaxCityUrl", district)
+        return await self._lookup("ajaxCityUrl", district, field="district")
 
     async def get_streets(self, city: str) -> dict[str, str]:
-        return await self._lookup("ajaxStreetUrl", city)
+        return await self._lookup("ajaxStreetUrl", city, field="city")
 
     async def get_house_numbers(self, street: str) -> dict[str, str]:
-        return await self._lookup("ajaxHouseNumberUrl", street)
+        return await self._lookup("ajaxHouseNumberUrl", street, field="street")
 
     async def get_intervals(self, street: str, house_number: str) -> dict[str, str]:
         return await self._lookup("ajaxIntervalUrl", house_number, street)
